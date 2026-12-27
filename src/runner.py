@@ -200,16 +200,38 @@ _IDENTITY = {
 }
 
 
+def go_bin() -> Path:
+    """Where 'go install' puts programs."""
+    if os.environ.get("GOBIN"):
+        return Path(os.environ["GOBIN"])
+    gopath = os.environ.get("GOPATH", "").split(os.pathsep)[0]
+    return (Path(gopath) if gopath else Path.home() / "go") / "bin"
+
+
 def verify_tool(name: str, command: str) -> str:
-    """Return the resolved path of a tool, or raise ToolError if it is missing or an impostor."""
-    path = shutil.which(command)
-    if not path:
-        raise ToolError(f"{name} not found (looked for {command!r}); install it or set tools.{name}")
+    """Return the resolved path of a tool, or raise ToolError if it is missing or an impostor.
+
+    A plain command name is looked up on PATH and then in Go's own folder, which is rarely on
+    PATH for background jobs and new terminals.
+    """
+    found = [shutil.which(command)]
+    if os.sep not in command:
+        found.append(shutil.which(command, path=str(go_bin())))
+    problem = None
+    for path in dict.fromkeys(p for p in found if p):
+        try:
+            return _identify(name, path)
+        except ToolError as exc:
+            problem = problem or exc
+    raise problem or ToolError(f"{name} not found (looked for {command!r}); run 'bountyflow setup' or set tools.{name}")
+
+
+def _identify(name: str, path: str) -> str:
     args, marker = _IDENTITY[name]
     try:
         out = subprocess.run([path, *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ToolError(f"{name}: {path} did not run: {exc}") from exc
     if marker not in (out.stdout + out.stderr).lower():
-        raise ToolError(f"{path} is not the expected {name} tool; set tools.{name} to the right path")
+        raise ToolError(f"{path} is not the expected {name} tool; run 'bountyflow setup' or set tools.{name} to the right path")
     return os.path.abspath(path)

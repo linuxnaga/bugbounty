@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bountyflow"
-version = "0.2.0"
+version = "0.3.0"
 description = "Scope-enforced recon, asset monitoring and report drafting for authorized bug bounty work"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["PyYAML>=6.0", "typer>=0.12"]
+dependencies = ["dnspython>=2.6", "PyYAML>=6.0", "typer>=0.12"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]

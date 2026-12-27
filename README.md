@@ -12,18 +12,19 @@ Needs Python 3.10+ on Linux or macOS.
 python3 -m venv .venv && . .venv/bin/activate
 pip install -e .
 
-go install github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest
-go install github.com/projectdiscovery/httpx/cmd/httpx@latest
-go install github.com/projectdiscovery/katana/cmd/katana@latest
-go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest
-go install github.com/lc/gau/v2/cmd/gau@latest
-nuclei -update-templates
-
-bountyflow doctor        # confirms the tools and templates are usable
+bountyflow setup         # installs Go if it is missing, the scanning tools and the check templates
 ```
 
-If `doctor` says httpx is not the expected tool, the Python package's `httpx` command is first on
-your PATH. Set `tools.httpx` to the full path, usually `~/go/bin/httpx`.
+`setup` skips what already works, so run it again if a step fails. It puts Go in
+`~/.local/share/bountyflow/go` and the tools in `~/go/bin`; neither has to be on your PATH. On a Mac,
+katana also needs Apple's command line tools (`xcode-select --install`). `bountyflow setup --upgrade`
+updates everything and `bountyflow doctor` checks it.
+
+### Update from 0.2
+
+Replace the code, keep your `config/`, `data/` and `outputs/` folders and run `pip install -e .` again,
+because there is a new dependency. The database is upgraded the first time it is opened, and a copy from
+before the upgrade is kept as `data/bountyflow.schema1.bak`. Version 0.2 cannot open the upgraded file.
 
 ## Use
 
@@ -36,6 +37,11 @@ bountyflow run acme                        # runs, or resumes an interrupted run
 bountyflow diff acme                       # new and changed since the previous run
 bountyflow report acme                     # rebuilds reports from the database
 bountyflow runs acme                       # run history
+bountyflow findings acme                   # findings with their number and status
+bountyflow review acme 12 --status dismissed --note "expected"
+bountyflow import acme scope.csv           # scope file from a HackerOne or Bugcrowd table
+bountyflow schedule set acme --at 06:30    # add --day monday for a weekly run
+bountyflow submissions                     # reports, payouts and response times per program
 ```
 
 Commands use the current folder unless you pass `--home` or set `BOUNTYFLOW_HOME`.
@@ -61,11 +67,42 @@ rate and template rules apply.
 - Service and finding links open the target in your own browser. Those visits are not covered by
   BountyFlow's rate limit or program headers.
 
-Daily run from cron:
+### Findings and reports
 
-```cron
-0 6 * * * cd /path/to/bountyflow && PATH=$HOME/go/bin:$PATH .venv/bin/bountyflow run acme 2>>data/cron.log
-```
+- Statuses are new, confirmed, reported, duplicate and dismissed. They carry over to later runs, and
+  dismissed findings no longer appear in changes, alerts, triage or drafts. Private notes never appear in a
+  report.
+- Open a finding to write your steps and impact, score it with CVSS 3.1, add screenshots and choose a
+  HackerOne, Bugcrowd or general layout. `platform:` in the program file sets the default. The page lists
+  what is still missing. BountyFlow never submits anything.
+- Text is masked when it is saved. **Screenshots are not**, so check them yourself.
+
+### Scheduled runs
+
+Set them under Runs and schedule. They start while the dashboard is open. Tick "Also run while the dashboard
+is closed", or run `bountyflow schedule background on`, to add a job that looks for due runs every five
+minutes (launchd on macOS, cron on Linux). `background off` removes it.
+
+- A run missed while the computer was off or asleep starts once, when it is back.
+- Alerts go to `notify.webhook_url` and, on macOS, to a notification. Only news triggers one.
+- Background runs do not see variables from your shell. Put values for `${VARIABLES}` in `config/.env`, one
+  `NAME=value` per line. Git ignores that file.
+- macOS may block background access to Desktop, Documents and Downloads, so keep the folder elsewhere.
+
+### Scope import
+
+Paste a table in the Scope tab or use `bountyflow import`. You see every row before anything is saved, and you
+have to confirm the authorization again. Rows that cannot be written exactly, such as one path on a shared
+host, are left out with a reason. An excluded host also excludes everything below it. Always compare the result
+with the policy page.
+
+### Passive checks
+
+The `passive` stage reports certificates that expire soon, missing security headers and DNS aliases that end
+at a name that does not exist or at a hosting service that answers 404. It reuses the responses of the probe
+stage and asks your own DNS resolver, so the target gets no extra requests. These are hints to verify, and
+many programs do not accept missing headers alone. Do not register or claim an abandoned name unless the
+policy allows it.
 
 Results are in `outputs/<program>/<run_id>/`: `triage.md`, `drafts/`, `diff.json`, three JSONL
 exports and redacted tool logs under `raw/`.
@@ -110,14 +147,16 @@ excludes are dropped for that program. `bountyflow doctor` shows the counts.
   rate limit does not apply to those requests.
 - **Redaction** is pattern based and will miss some secrets. Read every draft before sending it.
   Program headers are visible in local process lists while a tool runs.
-- **Retention.** Nothing is deleted automatically. `data/` and `outputs/` are private to your user.
+- **Retention.** Nothing is deleted automatically. `data/` and `outputs/` are private to your user, and
+  screenshots are kept in `data/attachments/`.
 
 ## Layout
 
 The source is in `src/` and installs under the import name `bountyflow`. Besides the modules in
 the original design there are `config.py` (strict YAML loading), `pipeline.py` (order, locking,
-resume), `notify.py` (webhook queue), `server.py` with `web/`
-(dashboard) and `stages/base.py` (shared helpers).
+resume), `notify.py` (webhook queue), `schedule.py` (scheduled runs), `installer.py` (setup),
+`scope_import.py`, `cvss.py`, `tracker.py` (submissions), `server.py` with `web/` (dashboard),
+`stages/passive.py` and `stages/base.py` (shared helpers).
 
 ## Tests
 

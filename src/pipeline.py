@@ -21,9 +21,10 @@ from .redactor import Redactor
 from .reporter import Reporter
 from .runner import Runner, ToolError, verify_tool
 from .scope import Resolver, system_resolver
-from .stages.base import Context, Stage
+from .stages.base import Context, DanglingLookup, Stage
 from .stages.check import Check, select_templates
 from .stages.discover import Discover
+from .stages.passive import Passive, dangling_alias
 from .stages.probe import Probe
 from .stages.recon import Recon
 
@@ -44,7 +45,7 @@ class Outcome:
 
 
 def stages_for(settings: Settings) -> list[Stage]:
-    return [s for s in (Recon(), Probe(), Discover(), Check()) if getattr(settings.stages, s.name)]
+    return [s for s in (Recon(), Probe(), Passive(), Discover(), Check()) if getattr(settings.stages, s.name)]
 
 
 @contextmanager
@@ -91,7 +92,7 @@ def sigterm_as_interrupt() -> Iterator[None]:
 
 
 def execute(home: Path, db: Database, settings: Settings, program: Program, *, fresh: bool = False,
-            resolver: Resolver = system_resolver) -> Outcome:
+            resolver: Resolver = system_resolver, dangling: DanglingLookup = dangling_alias) -> Outcome:
     if not program.authorized:
         raise PipelineError(
             f"{program.name}: set authorization.confirmed to true once you have read the program policy "
@@ -120,7 +121,7 @@ def execute(home: Path, db: Database, settings: Settings, program: Program, *, f
                         settings.limits.max_output_mb * 1024 * 1024, lock_fd)
         try:
             with tempfile.TemporaryDirectory(prefix="bountyflow-") as tmp:
-                ctx = Context(program, settings, db, run, runner, tools, Path(tmp), resolver)
+                ctx = Context(program, settings, db, run, runner, tools, Path(tmp), resolver, dangling)
                 clean = all([_run_stage(ctx, stage) for stage in stages])
         except BaseException:
             db.set_status(run["seq"], "interrupted")

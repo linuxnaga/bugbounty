@@ -55,6 +55,7 @@ class Lab:
     def __init__(self, home: Path) -> None:
         self.home = home
         self.addresses: dict[str, list[str]] = {}
+        self.aliases: dict[str, str] = {}  # host -> missing name that its CNAME ends at
         self.behaviour = {
             "subdomains": ["a.example.com", "b.example.com", "legacy.example.com", "evil.test"],
             "services": {"a.example.com": {"status_code": 200, "title": "A"},
@@ -87,7 +88,7 @@ class Lab:
         self.save()
         self.db = Database(self.home / "data" / "bountyflow.db")
         return execute(self.home, self.db, load_settings(self.home), load_program(self.home, "acme"),
-                       resolver=lambda h: self.addresses.get(h, ["93.184.216.34"]), **kwargs)
+                       resolver=lambda h: self.addresses.get(h, ["93.184.216.34"]), dangling=self.aliases.get, **kwargs)
 
     def calls(self, tool: str) -> list[tuple[list[str], list[str]]]:
         path = self.home / "calls.jsonl"

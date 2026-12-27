@@ -1,5 +1,6 @@
 # Copy this file to <program>.yaml and fill it in from the program's policy page.
 name: example_prog
+platform: generic          # generic, hackerone or bugcrowd; sets the layout of report drafts
 
 authorization:
   policy_url: https://example.com/security-policy

@@ -19,12 +19,16 @@ tools:                     # command names or full paths
 stages:
   recon: true
   probe: true
+  passive: true            # certificate, header and DNS checks on what probe already saw
   discover: true
   check: true
 
 probe:
   ports: ["http:80", "https:443"]
   allow_private: false     # true permits hosts that resolve to private addresses
+
+passive:
+  cert_days: 30            # report certificates that expire within this many days
 
 discover:
   crawl: true              # katana, GET only, same origin only, no form submission
@@ -61,6 +65,7 @@ notify:
   webhook_url: ""          # for example ${BOUNTYFLOW_WEBHOOK}
   format: generic          # generic, slack or discord
   max_items: 15
+  desktop: true            # macOS notification after a scheduled run that found something
 
 report:
   draft_min_severity: low  # info findings appear in triage.md only

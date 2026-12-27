@@ -82,7 +82,7 @@ def _start(lab):
     lab.save()
     # Resolve example.com names without DNS.
     code = ("import sys, bountyflow.pipeline as p, bountyflow.stages.base as b;"
-            "f=lambda h:['93.184.216.34'];p.execute.__kwdefaults__['resolver']=f;"
+            "f=lambda h:['93.184.216.34'];p.execute.__kwdefaults__.update(resolver=f,dangling=lambda h:None);"
             "sys.argv=['bountyflow','run','acme','--home',sys.argv[1]];from bountyflow.cli import main;main()")
     return subprocess.Popen([sys.executable, "-c", code, str(lab.home)], stderr=subprocess.PIPE, text=True)
 

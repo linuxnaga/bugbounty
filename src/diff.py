@@ -2,6 +2,7 @@
 
 "New" means never seen in an earlier finished run, and "changed" compares with the last
 time the item was seen. A host that drops out for one run therefore does not alert again.
+Dismissed findings never appear.
 """
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ from typing import Any
 
 from .db import FINAL, Database
 
+BUILT_IN = "bountyflow-"  # prefix of findings made by the passive stage rather than by nuclei
 # IP addresses and response bodies rotate constantly, so they are stored but not compared.
 WATCHED = ("status", "title", "server", "tech", "location", "cname")
 
@@ -58,11 +60,13 @@ def compute(db: Database, run: sqlite3.Row, base: sqlite3.Row | None = None) -> 
             "endpoint": ("endpoint_seen", "endpoint_id", "i.method, i.url"),
             "finding": ("finding_seen", "finding_id", "i.template_id, i.matcher, i.location, s.severity, s.data"),
         }[kind]
+        hidden = ("AND NOT EXISTS (SELECT 1 FROM reviews v WHERE v.finding_id = i.id AND v.status = 'dismissed')"
+                  if kind == "finding" else "")
         parent = {"host": "assets", "endpoint": "endpoints", "finding": "findings"}[kind]
         return db.conn.execute(
             f"SELECT {columns} FROM {table} s JOIN {parent} i ON i.id = s.{item} "
             f"WHERE s.run_seq = ? AND NOT EXISTS (SELECT 1 FROM {table} p JOIN runs r ON r.seq = p.run_seq "
-            f"WHERE p.{item} = s.{item} AND p.run_seq <= ? AND r.status IN (?,?)) ORDER BY i.id",
+            f"WHERE p.{item} = s.{item} AND p.run_seq <= ? AND r.status IN (?,?)) {hidden} ORDER BY i.id",
             (seq, cutoff, *FINAL)).fetchall()
 
     for row in unseen("host"):
@@ -93,11 +97,13 @@ def compute(db: Database, run: sqlite3.Row, base: sqlite3.Row | None = None) -> 
     if db.stage_complete(seq, "probe"):
         current = db.assets(seq, "service")
         diff.gone_services = [u for u in db.assets(cutoff, "service") if u not in current]
-    if db.stage_complete(seq, "check"):
+    complete = {stage for stage in ("passive", "check") if db.stage_complete(seq, stage)}
+    if complete:
         current_ids = {f["id"] for f in db.findings(seq)}
         diff.resolved_findings = [
             {k: f[k] for k in ("template_id", "matcher", "location", "severity")}
-            for f in db.findings(cutoff) if f["id"] not in current_ids]
+            for f in db.findings(cutoff) if f["id"] not in current_ids and f["status"] != "dismissed"
+            and ("passive" if f["template_id"].startswith(BUILT_IN) else "check") in complete]
     return diff
 
 

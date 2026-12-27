@@ -9,6 +9,10 @@ from ..runner import rate_flags
 from ..scope import ScopeError, parse_target
 from .base import Context, batches, clean, target_file
 
+# Names as httpx writes them.
+SECURITY_HEADERS = ("strict_transport_security", "content_security_policy", "x_content_type_options",
+                    "x_frame_options", "referrer_policy")
+
 
 class Probe:
     name = "probe"
@@ -35,6 +39,7 @@ class Probe:
                 "-config", ctx.empty_config(),
                 "-p", ",".join(ctx.settings.probe.ports),
                 "-sc", "-title", "-server", "-td", "-location", "-ip", "-cname", "-ct",
+                "-irh", "-tls-grab",  # read from the same response, so no extra requests
                 *rate_flags(ctx.rps, limits.concurrency, "-delay", "-t", unit="s"),
                 "-timeout", str(limits.request_timeout), "-retries", str(limits.retries),
                 *(["-deny", ",".join(denied)] if denied else []),
@@ -56,6 +61,8 @@ class Probe:
         parts = urlsplit(url)
         origin = f"{parts.scheme}://{parts.netloc}"
         cname = record.get("cname") or []
+        headers = record.get("header") if isinstance(record.get("header"), dict) else None
+        tls = record.get("tls") if isinstance(record.get("tls"), dict) else {}
         ctx.db.see_asset(ctx.seq, ctx.program.name, "service", origin, {
             "status": record.get("status_code"),
             "title": clean(record.get("title")),
@@ -65,4 +72,8 @@ class Probe:
             "content_type": clean(record.get("content_type"), 80),
             "cname": sorted(clean(c, 253) for c in cname),
             "ip": clean(record.get("host_ip") or record.get("host"), 64),
+            # None means that httpx did not report headers, which is not the same as having none.
+            "headers": None if headers is None else {
+                n: clean(headers[n], 500) for n in SECURITY_HEADERS if headers.get(n)},
+            "cert": {k: clean(tls.get(k), 200) for k in ("not_after", "subject_cn", "issuer_cn") if tls.get(k)},
         })

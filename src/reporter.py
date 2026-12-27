@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import urlsplit
 
+from . import cvss
 from .config import SEVERITIES, Program, Settings
 from .db import Database
 from .diff import Diff
@@ -73,6 +74,8 @@ class Reporter:
     def triage(self, run: sqlite3.Row, diff: Diff, findings: list[dict[str, Any]], drafts: dict[int, Path]) -> str:
         seq = run["seq"]
         services = self.db.assets(seq, "service")
+        dismissed = sum(f["status"] == "dismissed" for f in findings)
+        findings = [f for f in findings if f["status"] != "dismissed"]
         count = {s: sum(f["severity"] == s for f in findings) for s in SEVERITIES}
         out = [
             f"# Triage: {md(self.program.name)}", "",
@@ -111,7 +114,7 @@ class Reporter:
         new = {(f["template_id"], f["matcher"], f["location"]) for f in diff.new_findings}
         out += ["## Findings to review", ""]
         if findings:
-            out += ["| Severity | New | Check | Location | Draft |", "| --- | --- | --- | --- | --- |"]
+            out += ["| Severity | New | Status | Check | Location | Draft |", "| --- | --- | --- | --- | --- | --- |"]
             for f in findings:
                 draft = drafts.get(f["id"])
                 link = f"[draft]({draft.relative_to(self.out_dir).as_posix()})" if draft else ""
@@ -119,9 +122,11 @@ class Reporter:
                 if f["matcher"]:
                     label += f" ({f['matcher']})"
                 fresh = "yes" if (f["template_id"], f["matcher"], f["location"]) in new else ""
-                out.append(f"| {f['severity']} | {fresh} | {md(label)} | {code(f['location'])} | {link} |")
+                out.append(f"| {f['severity']} | {fresh} | {'' if f['status'] == 'new' else f['status']} | {md(label)} | {code(f['location'])} | {link} |")
         else:
             out.append("None.")
+        if dismissed:
+            out += ["", f"{dismissed} dismissed finding(s) not shown."]
         out += ["", "## Live services", ""]
         if services:
             out += ["| Service | Status | Title | Server | Technology |", "| --- | --- | --- | --- | --- |"]
@@ -146,7 +151,9 @@ class Reporter:
         floor = SEVERITIES.index(self.settings.report.draft_min_severity)
         drafts = {}
         for finding in findings:
-            if SEVERITIES.index(finding["severity"]) < floor:
+            # A finding that you confirmed gets a draft whatever severity the check gave it.
+            if finding["status"] in ("dismissed", "duplicate") or (
+                    SEVERITIES.index(finding["severity"]) < floor and finding["status"] == "new"):
                 continue
             identity = f"{finding['template_id']}|{finding['matcher']}|{finding['location']}"
             digest = hashlib.sha256(identity.encode()).hexdigest()[:8]
@@ -154,47 +161,97 @@ class Reporter:
             drafts[finding["id"]] = self._write(name, self.draft(run, finding))
         return drafts
 
-    def draft(self, run: sqlite3.Row, finding: dict[str, Any]) -> str:
+    def missing(self, finding: dict[str, Any]) -> list[str]:
+        """What still has to be done by hand before this report can be submitted."""
+        return [text for needed, text in (
+            (finding["status"] == "new", "Reproduce it by hand and mark it as confirmed"),
+            (not finding["steps"], "Write the steps you used"),
+            (not finding["impact"], "Describe the impact you confirmed"),
+            (not finding["cvss"], "Score the severity"),
+        ) if needed]
+
+    def fields(self, finding: dict[str, Any], platform: str) -> list[tuple[str, str]]:
+        """Values for the form fields around the report text, named as the platform names them."""
         data, location = finding["data"], finding["location"]
-        host = urlsplit(location if "://" in location else f"//{location}").hostname or location
-        out = [
-            f"# {md(data.get('name') or finding['template_id'])} on {md(host)}", "",
-            "> **Draft for manual review.** An automated check produced this. Reproduce it by hand, "
-            "confirm the impact and check the program policy before submitting.", "",
-            "## Overview", "",
-            "| Field | Value |", "| --- | --- |",
-            f"| Program | {md(self.program.name)} |",
-            f"| Policy | {md(self.program.policy_url)} |",
-            f"| Asset | {code(host)} |",
-            f"| Location | {code(location)} |",
-            f"| Suggested severity | {finding['severity']} (from the check, not assessed) |",
-            f"| Weakness | {md(', '.join(data.get('cwe') or [])) or 'TODO'} |",
-            f"| Check | {code(finding['template_id'])}{' / ' + code(finding['matcher']) if finding['matcher'] else ''} |",
-            f"| Run | {code(run['id'])} |", "",
-            "## Summary", "", md(data.get("description")) or "TODO: describe the issue in your own words.", "",
-            "## Steps to reproduce", "",
-            f"1. Request {code(location)}." if "://" in location else f"1. Open a TLS connection to {code(location)}.",
-            "2. Compare the response with the evidence below.",
-            "3. TODO: add the exact steps you used to confirm it by hand.", "",
-            "## Evidence", "", "Likely secrets and personal data are masked.", "",
-        ]
+        severity = f"{finding['severity']} (from the check, not assessed)"
+        if finding["cvss"]:
+            value, rating = cvss.score(finding["cvss"])
+            severity = f"{value} {rating} ({finding['cvss']})"
+        weakness = ", ".join(data.get("cwe") or []) or "TODO: choose the closest match"
+        title = f"{data.get('name') or finding['template_id']} on {_host(location)}"
+        if platform == "hackerone":
+            return [("Title", title), ("Asset", _host(location)), ("Weakness", weakness), ("Severity", severity)]
+        if platform == "bugcrowd":
+            return [("Summary title", title), ("Target", _host(location)),
+                    ("Technical severity", "TODO: choose the VRT category that matches"), ("URL / Location", location),
+                    ("CVSS", severity)]
+        return [("Title", title), ("Program", self.program.name), ("Policy", self.program.policy_url), ("Asset", _host(location)),
+                ("Location", location), ("Severity", severity), ("Weakness", weakness)]
+
+    def body(self, finding: dict[str, Any], platform: str) -> str:
+        """The report text, laid out like the platform's own template."""
+        data, location = finding["data"], finding["location"]
+        summary = [md(data.get("description")) or "TODO: describe the issue in your own words.", ""]
+        kind = "Look up the DNS records of" if data.get("type") == "dns" else \
+            "Request" if "://" in location and data.get("type") != "tls" else "Open a TLS connection to"
+        steps = [finding["steps"] or "\n".join([
+            f"1. {kind} {code(location)}.", "2. Compare the result with the evidence below.",
+            "3. TODO: add the exact steps you used to confirm it by hand."]), ""]
+        impact = [finding["impact"] or "TODO: state what an attacker gains here, based on what you confirmed.", ""]
+        evidence = []
         if data.get("extracted"):
-            out += ["Extracted values:", "", *[f"- {code(e)}" for e in data["extracted"]], ""]
+            evidence += ["Details from the check:", "", *[f"- {code(e)}" for e in data["extracted"]], ""]
         for label in ("request", "response"):
             if data.get(label):
-                out += [f"{label.capitalize()}:", "", fence(data[label]), ""]
-        out += [
-            "## Impact", "", "TODO: state what an attacker gains here, based on what you confirmed.", "",
-            "## Suggested fix", "", md(data.get("remediation")) or "TODO", "",
-        ]
-        if data.get("reference"):
-            out += ["## References", "", *[f"- {md(r)}" for r in data["reference"]], ""]
-        out += [
-            "## Before submitting", "",
-            "- [ ] Reproduced by hand", "- [ ] Asset and issue type are eligible under the current policy",
-            "- [ ] Not a known or duplicate issue", "- [ ] No secrets or personal data left in the evidence", "",
-        ]
+                evidence += [f"{label.capitalize()}, with likely secrets masked:", "", fence(data[label]), ""]
+        shots = [f"![{name}]({name})" for name, _ in shot_names(self.db.attachments(finding["id"]))]
+        if shots:
+            evidence += ["Screenshots:", "", *shots, ""]
+        evidence = evidence or ["TODO: attach a screenshot or the response you saw.", ""]
+        fix = [md(data["remediation"]), ""] if data.get("remediation") else []
+        references = [*[f"- {md(r)}" for r in data["reference"]], ""] if data.get("reference") else []
+
+        def section(title: str, lines: list[str]) -> list[str]:
+            return [f"## {title}", "", *lines] if lines else []
+
+        if platform == "hackerone":
+            parts = [("Summary", summary), ("Steps To Reproduce", steps), ("Supporting Material/References", evidence + references),
+                     ("Suggested fix", fix), ("Impact", impact)]
+        elif platform == "bugcrowd":
+            parts = [("Overview", summary), ("Walkthrough & PoC", steps), ("Vulnerability Evidence", evidence),
+                     ("Demonstrated Impact", impact), ("Suggested fix", fix), ("References", references)]
+        else:
+            parts = [("Summary", summary), ("Steps to reproduce", steps), ("Evidence", evidence), ("Impact", impact),
+                     ("Suggested fix", fix), ("References", references)]
+        return "\n".join(line for title, lines in parts for line in section(title, lines))
+
+    def draft(self, run: sqlite3.Row, finding: dict[str, Any], platform: str | None = None) -> str:
+        """One Markdown file: form fields, report text and, until it is finished, what is missing."""
+        platform = platform or self.program.platform
+        fields = self.fields(finding, platform)
+        out = [f"# {md(fields[0][1])}", ""]
+        missing = self.missing(finding)
+        if missing:
+            out += ["> **Draft for manual review.** An automated check produced this. Reproduce it by hand, "
+                    "confirm the impact and check the program policy before submitting.", ""]
+        out += ["| Field | Value |", "| --- | --- |", *(f"| {md(k)} | {md(v)} |" for k, v in fields[1:]),
+                f"| Check | {code(finding['template_id'])}{' / ' + code(finding['matcher']) if finding['matcher'] else ''} |",
+                f"| Run | {code(run['id'])} |", "", self.body(finding, platform)]
+        if missing:
+            out += ["## Before submitting", "", *(f"- [ ] {item}" for item in missing),
+                    "- [ ] Check that the asset and issue type are eligible under the current policy",
+                    "- [ ] Check that it is not a known or duplicate issue",
+                    "- [ ] Check the evidence and screenshots for secrets and personal data", ""]
         return "\n".join(out)
+
+
+def _host(location: str) -> str:
+    return urlsplit(location if "://" in location else f"//{location}").hostname or location
+
+
+def shot_names(attachments: list[sqlite3.Row]) -> list[tuple[str, sqlite3.Row]]:
+    """File names as used inside a report, numbered so that two uploads cannot collide."""
+    return [(f"{index}-{row['name']}", row) for index, row in enumerate(attachments, 1)]
 
 
 def _show(value: Any) -> str:
