@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bountyflow"
+version = "0.2.0"
+description = "Scope-enforced recon, asset monitoring and report drafting for authorized bug bounty work"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["PyYAML>=6.0", "typer>=0.12"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+bountyflow = "bountyflow.cli:main"
+
+# The source lives in src/ and is installed under the import name "bountyflow".
+[tool.setuptools]
+packages = ["bountyflow", "bountyflow.stages", "bountyflow.defaults", "bountyflow.web"]
+package-dir = { "bountyflow" = "src", "bountyflow.stages" = "src/stages", "bountyflow.defaults" = "src/defaults", "bountyflow.web" = "src/web" }
+package-data = { "bountyflow.defaults" = ["*.yaml"], "bountyflow.web" = ["*.html", "*.css", "*.js"] }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

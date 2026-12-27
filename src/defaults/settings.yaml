@@ -1,0 +1,70 @@
+# Global settings. Unknown keys are errors, so typos cannot silently change behaviour.
+
+limits:
+  max_rps: 5               # requests per second; a program's max_rps can only lower it
+  concurrency: 5           # parallel connections or templates inside one tool
+  batch_size: 25           # hosts per httpx command; also the unit of resume
+  command_timeout: 1800    # seconds before a tool is stopped
+  request_timeout: 10      # seconds per request
+  retries: 1
+  max_output_mb: 200       # stop a tool that prints more than this
+
+tools:                     # command names or full paths
+  subfinder: subfinder
+  httpx: httpx             # must be ProjectDiscovery httpx, not the Python package's CLI
+  katana: katana
+  gau: gau
+  nuclei: nuclei
+
+stages:
+  recon: true
+  probe: true
+  discover: true
+  check: true
+
+probe:
+  ports: ["http:80", "https:443"]
+  allow_private: false     # true permits hosts that resolve to private addresses
+
+discover:
+  crawl: true              # katana, GET only, same origin only, no form submission
+  archives: true           # gau, queries public archives rather than the target
+  depth: 2
+  max_pages_per_host: 200
+  crawl_minutes: 10
+  skip_urls:               # links the crawler never requests, because a GET may change state
+    - '(?:log|sign)[-_]?(?:out|off)'
+    - unsubscribe
+    - delete
+    - remove
+    - destroy
+    - deactivate
+    - cancel
+    - reset
+    - revoke
+    - reboot
+    - shutdown
+
+check:
+  severities: [info, low, medium]   # high and critical are not accepted
+  templates_dir: ~/nuclei-templates
+  # Every template is also vetted: GET/HEAD or TLS only, no payloads, scripts or attack strings.
+  template_paths:
+    - http/misconfiguration
+    - http/exposures
+    - ssl
+    # - http/technologies        # about 1,200 more requests per service
+    # - http/exposed-panels      # about 1,900 more requests per service
+  exclude_ids: []
+
+notify:
+  webhook_url: ""          # for example ${BOUNTYFLOW_WEBHOOK}
+  format: generic          # generic, slack or discord
+  max_items: 15
+
+report:
+  draft_min_severity: low  # info findings appear in triage.md only
+  max_evidence_chars: 4000
+  extra_redact_patterns: []
+
+resume_max_age_hours: 24   # older unfinished runs are abandoned and a new run starts

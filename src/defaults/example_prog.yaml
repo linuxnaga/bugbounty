@@ -1,0 +1,29 @@
+# Copy this file to <program>.yaml and fill it in from the program's policy page.
+name: example_prog
+
+authorization:
+  policy_url: https://example.com/security-policy
+  confirmed: false         # set to true after reading the policy; runs are refused until then
+
+in_scope:
+  domains:
+    - example.com          # this exact host only
+    - "*.example.com"      # every subdomain at any depth, but not example.com itself
+  cidrs: []                # for example 203.0.113.0/28
+
+# Always wins over in_scope.
+out_of_scope:
+  domains:
+    - legacy.example.com       # this exact host only
+    - "*.legacy.example.com"   # and everything below it
+  cidrs: []                    # hosts that resolve into these ranges are skipped too
+  regex:                       # matched against the host name and the full URL, ignoring case
+    - '^(?:dev|staging)[0-9]*\.'
+    - '/admin(?:/|$)'
+
+max_rps: 3
+max_cidr_hosts: 256
+
+headers:                   # sent with every request to the target; visible in local process lists
+  X-Bug-Bounty: your-handle
+  # X-Program-Token: ${PROGRAM_TOKEN}   # read from the environment and masked in all output

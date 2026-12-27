@@ -1,0 +1,13 @@
+__pycache__/
+*.egg-info/
+build/
+.pytest_cache/
+.venv/
+data/*
+!data/.gitkeep
+outputs/*
+!outputs/.gitkeep
+
+# Real program scope files stay local; only the example is shared.
+config/programs/*
+!config/programs/example_prog.yaml
