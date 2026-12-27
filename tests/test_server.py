@@ -71,7 +71,7 @@ def test_run_results_are_served_redacted(lab, web):
     status, detail = web("GET", base)
     assert status == 200 and len(detail["services"]) == 2 and detail["totals"]["hosts"] == 3
     status, finding = web("GET", f"{base}/findings/{detail['findings'][0]['id']}")
-    assert status == 200 and "Draft for manual review" in finding["draft"]
+    assert status == 200 and "TODO" in finding["draft"] and len(finding["missing"]) == 4
     assert "hunter2x" not in json.dumps(finding) and "verysecret1" not in json.dumps(finding)
     assert web("GET", f"{base}/endpoints?q=one")[1]["total"] == 1
     assert web("GET", f"{base}/endpoints?q=_")[1]["total"] == 1  # wildcards are literal

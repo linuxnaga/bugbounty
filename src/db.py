@@ -1,4 +1,4 @@
-"""SQLite state: runs, resumable tasks, assets, endpoints, findings, notifications."""
+"""SQLite state: runs, resumable tasks, assets, endpoints, findings, reviews, submissions, schedules."""
 from __future__ import annotations
 
 import json
@@ -8,9 +8,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 # Runs whose results were finalised. Only these count as "already seen" when diffing.
 FINAL = ("completed", "partial")
+REVIEW_STATUSES = ("new", "confirmed", "reported", "duplicate", "dismissed")
+SUBMISSION_STATUSES = ("submitted", "needs info", "triaged", "resolved", "duplicate", "informative", "not applicable")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -89,6 +91,47 @@ CREATE TABLE IF NOT EXISTS notifications (
     status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','sent')),
     attempts INTEGER NOT NULL DEFAULT 0
 );
+-- Added in schema 2. What a person decided about a finding; it outlives any single run.
+CREATE TABLE IF NOT EXISTS reviews (
+    finding_id INTEGER PRIMARY KEY REFERENCES findings(id) ON DELETE CASCADE,
+    status TEXT NOT NULL DEFAULT 'new' CHECK (status IN ('new','confirmed','reported','duplicate','dismissed')),
+    note TEXT NOT NULL DEFAULT '',
+    steps TEXT NOT NULL DEFAULT '',
+    impact TEXT NOT NULL DEFAULT '',
+    cvss TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS attachments (
+    id INTEGER PRIMARY KEY,
+    finding_id INTEGER NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    file TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (finding_id, file)
+);
+CREATE TABLE IF NOT EXISTS schedules (
+    program TEXT PRIMARY KEY,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    weekday INTEGER CHECK (weekday BETWEEN 0 AND 6),  -- 0 is Monday, NULL is every day
+    at TEXT NOT NULL,                                 -- local time, HH:MM
+    last_slot TEXT NOT NULL,                          -- UTC time of the newest slot already handled
+    last_result TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS submissions (
+    id INTEGER PRIMARY KEY,
+    program TEXT NOT NULL,
+    finding_id INTEGER REFERENCES findings(id) ON DELETE SET NULL,
+    title TEXT NOT NULL,
+    reference TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    submitted_on TEXT NOT NULL,
+    responded_on TEXT,
+    closed_on TEXT,
+    payout_cents INTEGER NOT NULL DEFAULT 0,
+    currency TEXT NOT NULL DEFAULT 'USD',
+    note TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS submissions_program ON submissions(program, submitted_on);
 """
 
 
@@ -106,10 +149,27 @@ class Database:
         self.conn.execute("PRAGMA journal_mode = WAL")
         self.conn.execute("PRAGMA synchronous = NORMAL")
         version = self.conn.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (0, SCHEMA_VERSION):
-            raise RuntimeError(f"database schema {version} is not supported by this version")
-        self.conn.executescript(_SCHEMA)
-        self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        if version > SCHEMA_VERSION:
+            raise RuntimeError(f"the database was written by a newer BountyFlow (schema {version}); update BountyFlow")
+        if version < SCHEMA_VERSION:
+            if version:
+                self._backup(Path(path), version)
+            # Every statement only adds something missing, so an upgrade keeps existing rows and
+            # two processes upgrading at once do no harm.
+            self.conn.executescript(f"BEGIN IMMEDIATE;{_SCHEMA}PRAGMA user_version = {SCHEMA_VERSION};COMMIT;")
+
+    def _backup(self, path: Path, version: int) -> None:
+        """Keep a copy from before the upgrade, because older releases cannot open the new schema."""
+        target = path.with_name(f"{path.stem}.schema{version}.bak")
+        if target.exists():
+            return
+        partial = target.with_name(f"{target.name}.{secrets.token_hex(4)}")
+        copy = sqlite3.connect(partial)
+        try:
+            self.conn.backup(copy)
+        finally:
+            copy.close()
+        partial.replace(target)
 
     def close(self) -> None:
         self.conn.close()
@@ -252,11 +312,61 @@ class Database:
 
     def findings(self, seq: int) -> list[dict[str, Any]]:
         rows = self.conn.execute(
-            "SELECT f.id, f.template_id, f.matcher, f.location, s.severity, s.data "
-            "FROM finding_seen s JOIN findings f ON f.id=s.finding_id WHERE s.run_seq=? "
+            "SELECT f.id, f.template_id, f.matcher, f.location, s.severity, s.data, "
+            "COALESCE(r.status,'new') AS status, COALESCE(r.note,'') AS note, COALESCE(r.steps,'') AS steps, "
+            "COALESCE(r.impact,'') AS impact, COALESCE(r.cvss,'') AS cvss "
+            "FROM finding_seen s JOIN findings f ON f.id=s.finding_id LEFT JOIN reviews r ON r.finding_id=f.id "
+            "WHERE s.run_seq=? "
             "ORDER BY CASE s.severity WHEN 'medium' THEN 0 WHEN 'low' THEN 1 ELSE 2 END, f.template_id, f.location",
             (seq,))
         return [{**dict(r), "data": json.loads(r["data"])} for r in rows]
+
+    def finding_program(self, finding_id: int) -> str | None:
+        row = self.conn.execute("SELECT program FROM findings WHERE id=?", (finding_id,)).fetchone()
+        return row["program"] if row else None
+
+    # --- reviews ------------------------------------------------------------
+    def review(self, finding_id: int, **changes: str) -> None:
+        """Update some of status, note, steps, impact and cvss, leaving the others as they are."""
+        if not changes or set(changes) - {"status", "note", "steps", "impact", "cvss"}:
+            raise ValueError("unknown review field")
+        if changes.get("status", "new") not in REVIEW_STATUSES:
+            raise ValueError(f"status must be one of {', '.join(REVIEW_STATUSES)}")
+        values = {**changes, "updated_at": now()}
+        self.conn.execute(
+            f"INSERT INTO reviews (finding_id, {', '.join(values)}) VALUES (?{',?' * len(values)}) "
+            f"ON CONFLICT DO UPDATE SET {', '.join(f'{k}=excluded.{k}' for k in values)}",
+            (finding_id, *values.values()))
+
+    def attachments(self, finding_id: int) -> list[sqlite3.Row]:
+        return self.conn.execute("SELECT * FROM attachments WHERE finding_id=? ORDER BY id", (finding_id,)).fetchall()
+
+    def attachment(self, program: str, attachment_id: int) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT a.* FROM attachments a JOIN findings f ON f.id=a.finding_id WHERE a.id=? AND f.program=?",
+            (attachment_id, program)).fetchone()
+
+    # --- schedules ----------------------------------------------------------
+    def schedules(self) -> list[sqlite3.Row]:
+        return self.conn.execute("SELECT * FROM schedules ORDER BY program").fetchall()
+
+    def schedule(self, program: str) -> sqlite3.Row | None:
+        return self.conn.execute("SELECT * FROM schedules WHERE program=?", (program,)).fetchone()
+
+    def set_schedule(self, program: str, enabled: bool, weekday: int | None, at: str, last_slot: str) -> None:
+        self.conn.execute(
+            "INSERT INTO schedules (program, enabled, weekday, at, last_slot) VALUES (?,?,?,?,?) ON CONFLICT DO UPDATE "
+            "SET enabled=excluded.enabled, weekday=excluded.weekday, at=excluded.at, last_slot=excluded.last_slot",
+            (program, int(enabled), weekday, at, last_slot))
+
+    def claim_slot(self, program: str, slot: str) -> bool:
+        """True for exactly one caller per slot, even when the dashboard and background job both look."""
+        return self.conn.execute(
+            "UPDATE schedules SET last_slot=? WHERE program=? AND enabled=1 AND last_slot < ?",
+            (slot, program, slot)).rowcount == 1
+
+    def schedule_result(self, program: str, result: str) -> None:
+        self.conn.execute("UPDATE schedules SET last_result=? WHERE program=?", (f"{now()} {result}", program))
 
     # --- notifications ------------------------------------------------------
     def queue_notification(self, seq: int, program: str, message: str) -> None:

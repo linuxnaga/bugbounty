@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import io
 import json
 import logging
 import os
@@ -20,26 +21,35 @@ import subprocess
 import sys
 import tempfile
 import threading
+import zipfile
 from contextlib import closing
+from dataclasses import dataclass, field
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from . import cvss, schedule, scope_import, tracker
 from . import diff as diffing
-from .config import ConfigError, check_name, load_program, load_settings
-from .db import Database
+from .config import PLATFORMS, ConfigError, check_name, load_env_file, load_program, load_settings, raw_program
+from .db import Database, now
 from .pipeline import running_pid
-from .reporter import Reporter
+from .redactor import Redactor
+from .reporter import Reporter, shot_names
+from .scope import ScopeError
 
 log = logging.getLogger("bountyflow")
 WEB = Path(__file__).resolve().parent / "web"
 DEFAULTS = Path(__file__).resolve().parent / "defaults"
 STATIC = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"), "/style.css": ("style.css", "text/css")}
 MAX_BODY = 256 * 1024
+MAX_IMAGE = 10 * 1024 * 1024
+MAX_IMAGES = 20
+# Recognised by content, never by the name or type the browser sends. SVG is not accepted because it can hold scripts.
+IMAGES = {"png": (b"\x89PNG\r\n\x1a\n", "image/png"), "jpg": (b"\xff\xd8\xff", "image/jpeg"), "gif": (b"GIF8", "image/gif")}
 PAGE = 200
-CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src data:; "
+CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; "
        "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 
 
@@ -47,6 +57,14 @@ class ApiError(Exception):
     def __init__(self, status: int, message: str) -> None:
         super().__init__(message)
         self.status = status
+
+
+@dataclass
+class Download:
+    """A response that is not JSON."""
+    body: bytes
+    kind: str
+    headers: dict[str, str] = field(default_factory=dict)
 
 
 class Dashboard:
@@ -102,7 +120,8 @@ class Dashboard:
         info["findings"] = {}
         if latest:
             info["findings"] = {r["severity"]: r["n"] for r in db.conn.execute(
-                "SELECT severity, COUNT(*) AS n FROM finding_seen WHERE run_seq=? GROUP BY severity", (latest["seq"],))}
+                "SELECT severity, COUNT(*) AS n FROM finding_seen s LEFT JOIN reviews r ON r.finding_id=s.finding_id "
+                "WHERE run_seq=? AND COALESCE(r.status,'new') IN ('new','confirmed') GROUP BY severity", (latest["seq"],))}
         info["state"] = self._state(name)
         return info
 
@@ -111,6 +130,10 @@ class Dashboard:
         with self._db() as db:
             info = self._program(db, name)
             info["runs"] = [self._run_info(db, r) for r in db.runs(name)[:100]]
+            info["schedule"] = schedule.describe(db.schedule(name))
+            info["submissions"] = tracker.listing(db, name)
+            info["tracker"] = tracker.summary(db, name)
+        info["background"] = self._background()
         text = path.read_text(encoding="utf-8")
         return info | {"config": text, "config_hash": _hash(text), "activity": self.activity(name)}
 
@@ -129,7 +152,7 @@ class Dashboard:
                 raise ApiError(400, str(exc)) from exc
             seq = row["seq"]
             services = [{"url": u, **d} for u, d in db.assets(seq, "service").items()]
-            findings = [{**{k: f[k] for k in ("id", "template_id", "matcher", "location", "severity")},
+            findings = [{**{k: f[k] for k in ("id", "template_id", "matcher", "location", "severity", "status")},
                          "name": f["data"].get("name", "")} for f in db.findings(seq)]
             count = lambda sql: db.conn.execute(sql, (seq,)).fetchone()[0]  # noqa: E731
             totals = {
@@ -155,16 +178,167 @@ class Dashboard:
                 (seq, like, PAGE, max(0, offset))).fetchall()
         return {"total": total, "offset": offset, "items": [dict(r) for r in rows]}
 
-    def finding(self, name: str, run_id: str, finding_id: int) -> dict[str, Any]:
+    def _open_finding(self, db: Database, name: str, run_id: str, finding_id: int) -> tuple[sqlite3.Row, dict[str, Any], Reporter]:
+        row = self._run(db, name, run_id)
+        finding = next((f for f in db.findings(row["seq"]) if f["id"] == finding_id), None)
+        if finding is None:
+            raise ApiError(404, "no such finding in this run")
+        return row, finding, Reporter(db, load_program(self.home, name), load_settings(self.home), self.home)
+
+    @staticmethod
+    def _platform(wanted: str | None, reporter: Reporter) -> str:
+        platform = wanted or reporter.program.platform
+        if platform not in PLATFORMS:
+            raise ApiError(400, "unknown platform")
+        return platform
+
+    def finding(self, name: str, run_id: str, finding_id: int, platform: str | None = None) -> dict[str, Any]:
         self._path(name)
         with self._db() as db:
-            row = self._run(db, name, run_id)
-            finding = next((f for f in db.findings(row["seq"]) if f["id"] == finding_id), None)
-            if finding is None:
-                raise ApiError(404, "no such finding in this run")
-            reporter = Reporter(db, load_program(self.home, name), load_settings(self.home), self.home)
+            _, finding, reporter = self._open_finding(db, name, run_id, finding_id)
+            platform = self._platform(platform, reporter)
+            text = reporter.redactor.text
             clean = reporter.redactor.data(finding)
-            return {**clean, "draft": reporter.redactor.text(reporter.draft(row, finding))}
+            return {**clean, "platform": platform, "score": cvss.score(finding["cvss"]) if finding["cvss"] else None,
+                    "fields": [[k, text(v)] for k, v in reporter.fields(finding, platform)],
+                    "draft": text(reporter.body(finding, platform)), "missing": reporter.missing(finding),
+                    "attachments": [{"id": a["id"], "name": label} for label, a in shot_names(db.attachments(finding_id))]}
+
+    def bundle(self, name: str, run_id: str, finding_id: int, platform: str | None) -> Download:
+        """The report and its screenshots in one zip file."""
+        self._path(name)
+        out = io.BytesIO()
+        with self._db() as db, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+            row, finding, reporter = self._open_finding(db, name, run_id, finding_id)
+            archive.writestr("report.md", reporter.redactor.text(reporter.draft(row, finding, self._platform(platform, reporter))))
+            for label, shot in shot_names(db.attachments(finding_id)):
+                archive.writestr(label, self._shot_path(shot).read_bytes())
+        return Download(out.getvalue(), "application/zip",
+                        {"Content-Disposition": f'attachment; filename="{name}-finding-{finding_id}.zip"'})
+
+    # --- reviews ------------------------------------------------------------
+    def _redactor(self, name: str) -> Redactor:
+        return Redactor(load_program(self.home, name).secret_literals, load_settings(self.home).report.extra_redact_patterns)
+
+    def _own_finding(self, db: Database, name: str, finding_id: int) -> None:
+        if db.finding_program(finding_id) != name:
+            raise ApiError(404, "no such finding")
+
+    def review(self, name: str, finding_id: int, body: dict[str, Any]) -> dict[str, Any]:
+        self._path(name)
+        if not all(isinstance(v, str) and len(v) <= 50000 for v in body.values()):
+            raise ApiError(400, "expected text")
+        if body.get("cvss"):
+            cvss.score(body["cvss"])
+        redact = self._redactor(name).text
+        changes = {k: redact(v) if k in ("note", "steps", "impact") else v for k, v in body.items()}
+        with self._db() as db:
+            self._own_finding(db, name, finding_id)
+            db.review(finding_id, **changes)
+        return changes
+
+    def _shot_path(self, row: sqlite3.Row) -> Path:
+        return self.home / "data" / "attachments" / str(row["finding_id"]) / row["file"]
+
+    def attach(self, name: str, finding_id: int, label: str, content: bytes) -> dict[str, Any]:
+        self._path(name)
+        extension = next((e for e, (magic, _) in IMAGES.items() if content.startswith(magic)), None)
+        if extension is None:
+            raise ApiError(400, "only PNG, JPEG and GIF images can be attached")
+        stem = re.sub(r"[^A-Za-z0-9_-]+", "-", Path(label).stem).strip("-")[:60] or "screenshot"
+        file = f"{hashlib.sha256(content).hexdigest()[:24]}.{extension}"
+        with self._db() as db:
+            self._own_finding(db, name, finding_id)
+            if len(db.attachments(finding_id)) >= MAX_IMAGES:
+                raise ApiError(409, f"a finding can hold {MAX_IMAGES} images")
+            path = self.home / "data" / "attachments" / str(finding_id) / file
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+            db.conn.execute("INSERT INTO attachments (finding_id, name, file, created_at) VALUES (?,?,?,?) ON CONFLICT DO NOTHING",
+                            (finding_id, f"{stem}.{extension}", file, now()))
+        return {"ok": True}
+
+    def _attachment(self, db: Database, name: str, attachment_id: int) -> sqlite3.Row:
+        row = db.attachment(name, attachment_id)
+        if row is None:
+            raise ApiError(404, "no such image")
+        return row
+
+    def attachment(self, name: str, attachment_id: int) -> Download:
+        self._path(name)
+        with self._db() as db:
+            path = self._shot_path(self._attachment(db, name, attachment_id))
+        if not path.is_file():
+            raise ApiError(404, "the image file is gone")
+        return Download(path.read_bytes(), IMAGES[path.suffix[1:]][1])
+
+    def detach(self, name: str, attachment_id: int) -> dict[str, Any]:
+        self._path(name)
+        with self._db() as db:
+            row = self._attachment(db, name, attachment_id)
+            db.conn.execute("DELETE FROM attachments WHERE id=?", (attachment_id,))
+        self._shot_path(row).unlink(missing_ok=True)
+        return {"ok": True}
+
+    # --- submissions and schedule -------------------------------------------
+    def overview(self) -> list[dict[str, Any]]:
+        with self._db() as db:
+            return [tracker.summary(db, name) for name in tracker.programs(db)]
+
+    def save_submission(self, name: str, body: dict[str, Any], submission_id: int | None = None) -> dict[str, Any]:
+        self._path(name)
+        with self._db() as db:
+            try:
+                return {"id": tracker.save(db, self._redactor(name), name, body, submission_id)}
+            except LookupError as exc:
+                raise ApiError(404, str(exc)) from exc
+
+    def delete_submission(self, name: str, submission_id: int) -> dict[str, Any]:
+        self._path(name)
+        with self._db() as db:
+            try:
+                tracker.delete(db, name, submission_id)
+            except LookupError as exc:
+                raise ApiError(404, str(exc)) from exc
+        return {"ok": True}
+
+    def _background(self) -> dict[str, Any]:
+        try:
+            return schedule.Background(self.home).status()
+        except (schedule.ScheduleError, OSError, subprocess.SubprocessError) as exc:
+            return {"supported": False, "installed": False, "warning": str(exc)}
+
+    def save_schedule(self, name: str, body: dict[str, Any]) -> dict[str, Any]:
+        self._path(name)
+        with self._db() as db:
+            schedule.save(db, name, body.get("enabled"), body.get("weekday"), body.get("at"))
+            return schedule.describe(db.schedule(name)) or {}
+
+    def set_background(self, enabled: Any) -> dict[str, Any]:
+        job = schedule.Background(self.home)
+        try:
+            job.install() if enabled is True else job.remove()
+        except (schedule.ScheduleError, OSError, subprocess.SubprocessError) as exc:
+            raise ApiError(409, str(exc)) from exc
+        return job.status()
+
+    # --- scope import -------------------------------------------------------
+    def read_scope(self, name: str, text: Any) -> dict[str, Any]:
+        self._path(name)
+        if not isinstance(text, str):
+            raise ApiError(400, "paste the table as text")
+        return {"entries": scope_import.to_dicts(scope_import.parse(text)),
+                "platform": "hackerone" if scope_import.looks_like_hackerone(text) else None}
+
+    def build_scope(self, name: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Return a proposed scope file. Saving it is a separate step that the person takes."""
+        self._path(name)
+        choices = body.get("choices")
+        if not isinstance(choices, list) or not all(
+                isinstance(c, list) and len(c) == 2 and all(isinstance(x, str) for x in c) for c in choices):
+            raise ApiError(400, "expected a list of targets")
+        platform = body.get("platform") if body.get("platform") in PLATFORMS else None
+        return {"text": scope_import.build(name, raw_program(self.home, name), [(a, b) for a, b in choices], platform)}
 
     def scope_check(self, name: str, targets: Any) -> list[dict[str, Any]]:
         self._path(name)
@@ -198,6 +372,7 @@ class Dashboard:
                 trial = Path(tmp) / "config" / "programs" / path.name
                 trial.parent.mkdir(parents=True)
                 trial.write_text(text, encoding="utf-8")
+                load_env_file(self.home)
                 load_program(Path(tmp), name)
             staged = path.with_name(f".{path.name}.tmp")
             staged.write_text(text, encoding="utf-8")
@@ -311,7 +486,7 @@ class Handler(BaseHTTPRequestHandler):
     def _send(self, status: int, body: bytes, kind: str, extra: dict[str, str] | None = None) -> None:
         self.send_response(status)
         headers = {
-            "Content-Type": f"{kind}; charset=utf-8", "Content-Length": str(len(body)), "Cache-Control": "no-store",
+            "Content-Type": f"{kind}; charset=utf-8" if kind.startswith(("text/", "application/json")) else kind, "Content-Length": str(len(body)), "Cache-Control": "no-store",
             "Content-Security-Policy": CSP, "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
             "Cross-Origin-Resource-Policy": "same-origin", **(extra or {}),
         }
@@ -320,13 +495,16 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _download(self, item: Download) -> None:
+        self._send(200, item.body, item.kind, item.headers)
+
     def _json(self, status: int, value: Any) -> None:
         self._send(status, json.dumps(value).encode(), "application/json")
 
     def do_GET(self) -> None:
         self._handle()
 
-    do_POST = do_PUT = do_GET
+    do_POST = do_PUT = do_DELETE = do_GET
 
     def _handle(self) -> None:
         try:
@@ -345,23 +523,30 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == "GET" and url.path in STATIC:
                 name, kind = STATIC[url.path]
                 return self._send(200, (WEB / name).read_bytes(), kind)
-            self._json(200, self._route(url.path, query))
+            result = self._route(url.path, query)
+            self._download(result) if isinstance(result, Download) else self._json(200, result)
         except ApiError as exc:
             self._json(exc.status, {"error": str(exc)})
-        except ConfigError as exc:
+        except (ConfigError, ScopeError) as exc:
             self._json(422, {"error": str(exc)})
+        except ValueError as exc:
+            log.debug("refused input", exc_info=True)
+            self._json(400, {"error": str(exc)})
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             pass
         except Exception:
             log.exception("dashboard request failed")
             self._json(500, {"error": "Something went wrong. Details are in the terminal running the dashboard."})
 
-    def _body(self) -> dict[str, Any]:
+    def _read(self, limit: int) -> bytes:
         length = _int(self.headers.get("Content-Length") or "0")
-        if not 0 <= length <= MAX_BODY:
-            raise ApiError(413, "request too large")
+        if not 0 <= length <= limit:
+            raise ApiError(413, f"too large; the limit is {limit // 1024} KB")
+        return self.rfile.read(length)
+
+    def _body(self) -> dict[str, Any]:
         try:
-            value = json.loads(self.rfile.read(length) or b"{}")
+            value = json.loads(self._read(MAX_BODY) or b"{}")
         except ValueError as exc:
             raise ApiError(400, "invalid JSON") from exc
         if not isinstance(value, dict):
@@ -371,24 +556,45 @@ class Handler(BaseHTTPRequestHandler):
     def _route(self, path: str, query: dict[str, str]) -> Any:
         app = self.server.dashboard
         parts = [unquote(p) for p in path.strip("/").split("/")]
-        body = self._body() if self.command != "GET" else {}
         name = parts[2] if len(parts) > 2 else ""
-        routes: dict[tuple[str, int, str], Callable[[], Any]] = {
-            ("GET", 2, ""): app.programs,
-            ("POST", 2, ""): lambda: app.create_program(body.get("name")),
-            ("GET", 3, ""): lambda: app.program(name),
-            ("GET", 4, "activity"): lambda: app.activity(name),
-            ("POST", 4, "start"): lambda: app.start(name, body.get("fresh") is True),
-            ("POST", 4, "stop"): lambda: app.stop(name),
-            ("POST", 4, "scope"): lambda: app.scope_check(name, body.get("targets")),
-            ("PUT", 4, "config"): lambda: app.save_config(name, body.get("text"), body.get("config_hash")),
-            ("GET", 5, "runs"): lambda: app.run_detail(name, parts[4], query.get("base")),
-            ("GET", 6, "runs"): lambda: app.endpoints(
-                name, parts[4], query.get("q", ""), _int(query.get("offset", "0"))) if parts[5] == "endpoints" else None,
-            ("GET", 7, "runs"): lambda: app.finding(
-                name, parts[4], _int(parts[6])) if parts[5] == "findings" else None,
+        # Images arrive as they are; everything else is JSON.
+        if self.command == "POST" and len(parts) == 6 and parts[:2] == ["api", "programs"] \
+                and (parts[3], parts[5]) == ("findings", "attachments"):
+            return app.attach(name, _int(parts[4]), query.get("name", ""), self._read(MAX_IMAGE))
+        body = self._body() if self.command != "GET" else {}
+        top: dict[tuple[str, ...], Callable[[], Any]] = {
+            ("GET", "overview"): app.overview,
+            ("GET", "cvss"): lambda: cvss.score(query.get("vector", "")),
+            ("PUT", "background"): lambda: app.set_background(body.get("enabled")),
         }
-        action = routes.get((self.command, len(parts), parts[3] if len(parts) > 3 else ""))
+        if len(parts) == 2 and parts[0] == "api" and (self.command, parts[1]) in top:
+            return top[self.command, parts[1]]()
+        # (method, number of parts, 4th part, 6th part)
+        routes: dict[tuple[str, int, str, str], Callable[[], Any]] = {
+            ("GET", 2, "", ""): app.programs,
+            ("POST", 2, "", ""): lambda: app.create_program(body.get("name")),
+            ("GET", 3, "", ""): lambda: app.program(name),
+            ("GET", 4, "activity", ""): lambda: app.activity(name),
+            ("POST", 4, "start", ""): lambda: app.start(name, body.get("fresh") is True),
+            ("POST", 4, "stop", ""): lambda: app.stop(name),
+            ("POST", 4, "scope", ""): lambda: app.scope_check(name, body.get("targets")),
+            ("POST", 4, "import", ""): lambda: app.read_scope(name, body.get("text")),
+            ("POST", 4, "proposal", ""): lambda: app.build_scope(name, body),
+            ("PUT", 4, "config", ""): lambda: app.save_config(name, body.get("text"), body.get("config_hash")),
+            ("PUT", 4, "schedule", ""): lambda: app.save_schedule(name, body),
+            ("POST", 4, "submissions", ""): lambda: app.save_submission(name, body),
+            ("PUT", 5, "submissions", ""): lambda: app.save_submission(name, body, _int(parts[4])),
+            ("DELETE", 5, "submissions", ""): lambda: app.delete_submission(name, _int(parts[4])),
+            ("PUT", 5, "findings", ""): lambda: app.review(name, _int(parts[4]), body),
+            ("GET", 5, "attachments", ""): lambda: app.attachment(name, _int(parts[4])),
+            ("DELETE", 5, "attachments", ""): lambda: app.detach(name, _int(parts[4])),
+            ("GET", 5, "runs", ""): lambda: app.run_detail(name, parts[4], query.get("base")),
+            ("GET", 6, "runs", "endpoints"): lambda: app.endpoints(name, parts[4], query.get("q", ""), _int(query.get("offset", "0"))),
+            ("GET", 7, "runs", "findings"): lambda: app.finding(name, parts[4], _int(parts[6]), query.get("platform")),
+            ("GET", 8, "runs", "findings"): lambda: app.bundle(name, parts[4], _int(parts[6]), query.get("platform"))
+            if parts[7] == "bundle" else None,
+        }
+        action = routes.get((self.command, len(parts), parts[3] if len(parts) > 3 else "", parts[5] if len(parts) > 5 else ""))
         result = action() if action and parts[:2] == ["api", "programs"] else None
         if result is None:
             raise ApiError(404, "not found")

@@ -38,6 +38,8 @@ _BLOCKED_TAGS = {
     "ssti", "xxe", "injection", "crlf", "traversal", "deserialization", "auth-bypass", "file-upload",
     "fileupload", "intrusive-check", "dast", "honeypot", "local",
 }
+# The passive stage reports these from data it already has, once per service instead of per header.
+_COVERED_BY_PASSIVE = {"http-missing-security-headers", "expired-ssl"}
 _PLACEHOLDER = re.compile(r"\{\{(.*?)\}\}")
 _SAFE_PLACEHOLDERS = {"BaseURL", "RootURL", "Hostname", "Host", "Port", "Scheme", "Path", "randstr"}
 _START = re.compile(r"^\{\{(?:BaseURL|RootURL)\}\}(?=[/?]|$)")
@@ -165,6 +167,7 @@ def select_templates(settings: Settings) -> tuple[dict[str, Verdict], dict[str, 
     if not root.is_dir():
         raise FileNotFoundError(f"nuclei templates not found at {root} (run: nuclei -update-templates)")
     ignored_ids, ignored_files = set(config.exclude_ids), set()
+    covered = _COVERED_BY_PASSIVE if settings.stages.passive and settings.stages.probe else set()
     try:
         ignore = yaml.load((root / ".nuclei-ignore").read_text(encoding="utf-8"), Loader=_Loader) or {}
         ignored_files = {str((root / f).resolve()) for f in ignore.get("files") or []}
@@ -176,7 +179,9 @@ def select_templates(settings: Settings) -> tuple[dict[str, Verdict], dict[str, 
         try:
             doc = yaml.load(path.read_text(encoding="utf-8"), Loader=_Loader)
             verdict = vet_template(doc, set(config.severities))
-            if verdict.safe and (doc.get("id") in ignored_ids or str(path) in ignored_files):
+            if verdict.safe and doc.get("id") in covered:
+                verdict = Verdict(False, "already covered by the passive checks")
+            elif verdict.safe and (doc.get("id") in ignored_ids or str(path) in ignored_files):
                 verdict = Verdict(False, "excluded by configuration")
         except (OSError, UnicodeDecodeError, yaml.YAMLError):
             verdict = Verdict(False, "unreadable")

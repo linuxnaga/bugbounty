@@ -8,6 +8,9 @@ data/*
 outputs/*
 !outputs/.gitkeep
 
+# Secrets for ${VARIABLES} in the config files.
+config/.env
+
 # Real program scope files stay local; only the example is shared.
 config/programs/*
 !config/programs/example_prog.yaml

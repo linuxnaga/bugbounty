@@ -18,7 +18,9 @@ _ENV = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)\}")
 _SLUG = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _HEADER_NAME = re.compile(r"^[A-Za-z0-9-]{1,64}$")
 _PORT = re.compile(r"^(?:(?:http|https):)?(\d{1,5})$")
+_ENV_LINE = re.compile(r"^(?:export\s+)?([A-Z_][A-Z0-9_]*)=(.*)$")
 SEVERITIES = ("info", "low", "medium")
+PLATFORMS = ("generic", "hackerone", "bugcrowd")
 
 
 class ConfigError(ValueError):
@@ -65,6 +67,7 @@ class Tools:
 class Stages:
     recon: bool = True
     probe: bool = True
+    passive: bool = True
     discover: bool = True
     check: bool = True
 
@@ -87,6 +90,14 @@ class Probe:
             match = _PORT.match(port)
             if not match or not 1 <= int(match.group(1)) <= 65535:
                 raise ConfigError(f"probe.ports: {port!r} is not a port such as 8080 or https:8443")
+
+
+@dataclass
+class Passive:
+    cert_days: int = 30
+
+    def validate(self) -> None:
+        _bounds("passive.cert_days", self.cert_days, 1, 365)
 
 
 @dataclass
@@ -138,8 +149,10 @@ class Notify:
     webhook_url: str = ""
     format: str = "generic"
     max_items: int = 15
+    desktop: bool = True
 
     def validate(self) -> None:
+        _is_bool("notify.desktop", self.desktop)
         if self.format not in ("generic", "slack", "discord"):
             raise ConfigError("notify.format must be generic, slack or discord")
         _bounds("notify.max_items", self.max_items, 1, 50)
@@ -174,6 +187,7 @@ class Settings:
     tools: Tools = field(default_factory=Tools)
     stages: Stages = field(default_factory=Stages)
     probe: Probe = field(default_factory=Probe)
+    passive: Passive = field(default_factory=Passive)
     discover: Discover = field(default_factory=Discover)
     check: Check = field(default_factory=Check)
     notify: Notify = field(default_factory=Notify)
@@ -190,6 +204,7 @@ class Program:
     max_rps: float | None
     headers: dict[str, str]
     secret_literals: list[str]
+    platform: str = "generic"
 
     def rps(self, settings: Settings) -> float:
         """The lower of the global and program limits always wins."""
@@ -209,6 +224,25 @@ def _is_bool(name: str, value: Any) -> None:
 def _strings(name: str, value: Any) -> None:
     if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
         raise ConfigError(f"{name} must be a list of text values")
+
+
+def load_env_file(home: Path) -> None:
+    """Read config/.env, for scheduled runs that do not start from your shell. The shell wins."""
+    try:
+        lines = (home / "config" / ".env").read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return
+    for number, line in enumerate(lines, 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = _ENV_LINE.match(line)
+        if not match:
+            raise ConfigError(f"config/.env line {number} must look like NAME=value")
+        value = match.group(2).strip()
+        if len(value) > 1 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        os.environ.setdefault(match.group(1), value)
 
 
 def expand_env(value: str, where: str) -> str:
@@ -262,6 +296,7 @@ def _only(where: str, data: Any, allowed: set[str]) -> dict[str, Any]:
 
 
 def load_settings(home: Path) -> Settings:
+    load_env_file(home)
     settings = Settings()
     sections = {f.name for f in fields(Settings)}
     data = _only("settings.yaml", _read_yaml(home / "config" / "settings.yaml"), sections)
@@ -293,14 +328,24 @@ def check_name(name: str) -> None:
         raise ConfigError("program names use lowercase letters, digits, - and _")
 
 
+def raw_program(home: Path, name: str) -> dict[str, Any]:
+    """The program file as written, with ${VARIABLES} left alone."""
+    check_name(name)
+    return _read_yaml(home / "config" / "programs" / f"{name}.yaml")
+
+
 def load_program(home: Path, name: str) -> Program:
     check_name(name)
+    load_env_file(home)
     path = home / "config" / "programs" / f"{name}.yaml"
     data = _only(path.name, _read_yaml(path), {
-        "name", "authorization", "in_scope", "out_of_scope", "max_rps", "headers", "max_cidr_hosts",
+        "name", "platform", "authorization", "in_scope", "out_of_scope", "max_rps", "headers", "max_cidr_hosts",
     })
     if data.get("name", name) != name:
         raise ConfigError(f"{path.name}: name must match the file name")
+    platform = data.get("platform", "generic")
+    if platform not in PLATFORMS:
+        raise ConfigError(f"platform must be one of {', '.join(PLATFORMS)}")
     auth = _only(f"{path.name} authorization", data.get("authorization"), {"policy_url", "confirmed"})
     max_hosts = data.get("max_cidr_hosts", 256)
     _bounds("max_cidr_hosts", max_hosts, 1, 65536)
@@ -339,4 +384,5 @@ def load_program(home: Path, name: str) -> Program:
         max_rps=data.get("max_rps"),
         headers=headers,
         secret_literals=secrets,
+        platform=platform,
     )

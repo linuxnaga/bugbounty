@@ -9,12 +9,15 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Protocol
+from typing import Any, Callable, Iterable, Iterator, Protocol
 
 from ..config import Program, Settings
 from ..db import Database
 from ..runner import Runner
 from ..scope import Resolver, Scope, system_resolver
+
+# Returns the alias a missing name ends at, or None when the name exists or the lookup is unclear.
+DanglingLookup = Callable[[str], "str | None"]
 
 log = logging.getLogger("bountyflow")
 
@@ -36,6 +39,7 @@ class Context:
     tools: dict[str, str]
     workdir: Path
     resolver: Resolver = system_resolver
+    dangling: DanglingLookup | None = None
 
     @property
     def scope(self) -> Scope:
